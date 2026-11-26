@@ -1,0 +1,308 @@
+diff --git a/src/args.cc b/src/args.cc
+index 5f65f66..23ed207 100644
+--- a/src/args.cc
++++ b/src/args.cc
+@@ -8,6 +8,9 @@
+ 
+ #include "args.h"
+ 
++#include <fstream>
++#include <sstream>
++
+ #include <cstdlib>
+ #include <cstdint>
+ 
+@@ -38,6 +41,10 @@ Args::Args() {
+   label = "__label__";
+   verbose = 2;
+   pretrainedVectors = "";
++  segFile = "";
++  segMode = "replace";
++  segMarkers = 1;
++  segs = std::make_shared<std::unordered_map<std::string, std::vector<std::string>>>();
+   saveOutput = false;
+   seed = 0;
+ 
+@@ -182,6 +189,16 @@ void Args::parseArgs(const std::vector<std::string>& args) {
+         label = std::string(args.at(ai + 1));
+       } else if (args[ai] == "-verbose") {
+         verbose = std::stoi(args.at(ai + 1));
++      } else if (args[ai] == "-segFile") {
++        segFile = std::string(args.at(ai + 1));
++      } else if (args[ai] == "-segMarkers") {
++        segMarkers = std::stoi(args.at(ai + 1));
++      } else if (args[ai] == "-segMode") {
++        segMode = std::string(args.at(ai + 1));
++        if (segMode != "replace" && segMode != "add") {
++          std::cerr << "-segMode must be replace or add" << std::endl;
++          exit(EXIT_FAILURE);
++        }
+       } else if (args[ai] == "-pretrainedVectors") {
+         pretrainedVectors = std::string(args.at(ai + 1));
+       } else if (args[ai] == "-saveOutput") {
+@@ -230,7 +247,7 @@ void Args::parseArgs(const std::vector<std::string>& args) {
+     printHelp();
+     exit(EXIT_FAILURE);
+   }
+-  if (wordNgrams <= 1 && maxn == 0 && !hasAutotune()) {
++  if (wordNgrams <= 1 && maxn == 0 && segFile.empty() && !hasAutotune()) {
+     bucket = 0;
+   }
+ }
+@@ -284,6 +301,9 @@ void Args::printTrainingHelp() {
+       << "  -thread             number of threads (set to 1 to ensure "
+          "reproducible results) ["
+       << thread << "]\n"
++      << "  -segFile            word<TAB>piece piece ... file (BPE/Morfessor) [" << segFile << "]\n"
++      << "  -segMode            replace (pieces only) or add (pieces + char n-grams) [" << segMode << "]\n"
++      << "  -segMarkers         1: mark first/last piece with < >, 0: no markers [" << segMarkers << "]\n"
+       << "  -pretrainedVectors  pretrained word vectors for supervised "
+          "learning ["
+       << pretrainedVectors << "]\n"
+@@ -491,4 +511,78 @@ int64_t Args::getAutotuneModelSize() const {
+   return size * multiplier;
+ }
+ 
++
++// [thesis] ---------- external segmentation ----------
++void Args::loadSegFile() {
++  std::ifstream in(segFile);
++  if (!in.is_open()) {
++    throw std::invalid_argument(segFile + " cannot be opened!");
++  }
++  segs = std::make_shared<std::unordered_map<std::string, std::vector<std::string>>>();
++  std::string line;
++  while (std::getline(in, line)) {
++    size_t tab = line.find('\t');
++    if (tab == std::string::npos) {
++      continue;
++    }
++    std::string word = line.substr(0, tab);
++    std::vector<std::string> pieces;
++    std::istringstream rest(line.substr(tab + 1));
++    std::string p;
++    while (rest >> p) {
++      pieces.push_back(p);
++    }
++    if (!word.empty() && !pieces.empty()) {
++      (*segs)[word] = pieces;
++    }
++  }
++  std::cerr << "Loaded segmentation for " << segs->size() << " words from "
++            << segFile << " (mode: " << segMode << ")" << std::endl;
++}
++
++void Args::saveSegs(std::ostream& out) const {
++  int32_t n = segMode.size();
++  out.write((char*)&n, sizeof(int32_t));
++  out.write(segMode.data(), n);
++  out.write((char*)&segMarkers, sizeof(int));
++  int64_t count = segs->size();
++  out.write((char*)&count, sizeof(int64_t));
++  for (const auto& kv : *segs) {
++    out.write(kv.first.data(), kv.first.size());
++    out.put(0);
++    int32_t np = kv.second.size();
++    out.write((char*)&np, sizeof(int32_t));
++    for (const auto& p : kv.second) {
++      out.write(p.data(), p.size());
++      out.put(0);
++    }
++  }
++}
++
++void Args::loadSegs(std::istream& in, int32_t version) {
++  int32_t n;
++  in.read((char*)&n, sizeof(int32_t));
++  segMode.assign(n, ' ');
++  in.read(&segMode[0], n);
++  segMarkers = 1;
++  if (version >= 14) {
++    in.read((char*)&segMarkers, sizeof(int));
++  }
++  int64_t count;
++  in.read((char*)&count, sizeof(int64_t));
++  segs = std::make_shared<std::unordered_map<std::string, std::vector<std::string>>>();
++  segs->reserve(count);
++  for (int64_t i = 0; i < count; i++) {
++    std::string word;
++    std::getline(in, word, '\0');
++    int32_t np;
++    in.read((char*)&np, sizeof(int32_t));
++    std::vector<std::string> pieces(np);
++    for (int32_t j = 0; j < np; j++) {
++      std::getline(in, pieces[j], '\0');
++    }
++    (*segs)[word] = pieces;
++  }
++}
++
+ } // namespace fasttext
+diff --git a/src/args.h b/src/args.h
+index 3e04d6c..d462030 100644
+--- a/src/args.h
++++ b/src/args.h
+@@ -9,8 +9,10 @@
+ #pragma once
+ 
+ #include <istream>
++#include <memory>
+ #include <ostream>
+ #include <string>
++#include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+ 
+@@ -57,6 +59,15 @@ class Args {
+   std::string label;
+   int verbose;
+   std::string pretrainedVectors;
++  // [thesis] external segmentation (BPE / Morfessor): word -> pieces
++  std::string segFile;
++  std::string segMode;  // "replace": pieces only; "add": pieces + char n-grams
++  int segMarkers;       // 1: mark first/last piece with < >, 0: no markers
++  // shared_ptr: Args is copied often (e.g. by the Python getArgs()), the table is not
++  std::shared_ptr<std::unordered_map<std::string, std::vector<std::string>>> segs;
++  void loadSegFile();
++  void saveSegs(std::ostream&) const;
++  void loadSegs(std::istream&, int32_t version);
+   bool saveOutput;
+   int seed;
+ 
+diff --git a/src/dictionary.cc b/src/dictionary.cc
+index c23e35f..765be1d 100644
+--- a/src/dictionary.cc
++++ b/src/dictionary.cc
+@@ -173,6 +173,26 @@ void Dictionary::computeSubwords(
+     const std::string& word,
+     std::vector<int32_t>& ngrams,
+     std::vector<std::string>* substrings) const {
++  // [thesis] external segmentation (BPE / Morfessor).
++  // - an unsplit word adds no piece (its word row already represents it);
++  // - pieces never used by a vocabulary word are skipped (their rows were never
++  //   trained), so such OOV words fall back to "no information";
++  // - pieces are hashed with a #SEG# prefix into the same bucket space.
++  if (args_->segs && !args_->segs->empty()) {
++    for (const auto& piece : segPieces(word)) {
++      if (trainedPieces_.count(piece) == 0) {
++        continue;
++      }
++      int32_t h = hash("#SEG#" + piece) % args_->bucket;
++      pushHash(ngrams, h);
++      if (substrings) {
++        substrings->push_back(piece);
++      }
++    }
++    if (args_->segMode == "replace") {
++      return;
++    }
++  }
+   for (size_t i = 0; i < word.size(); i++) {
+     std::string ngram;
+     if ((word[i] & 0xC0) == 0x80) {
+@@ -194,7 +214,42 @@ void Dictionary::computeSubwords(
+   }
+ }
+ 
++// [thesis] pieces of a word as used for hashing ("<walk", "ed>" with markers).
++// Returns nothing for words that are not in the table or are not split.
++std::vector<std::string> Dictionary::segPieces(const std::string& word) const {
++  std::vector<std::string> out;
++  auto it = args_->segs->find(word.substr(1, word.size() - 2)); // strip < >
++  if (it == args_->segs->end() || it->second.size() < 2) {
++    return out;
++  }
++  const auto& pieces = it->second;
++  for (size_t k = 0; k < pieces.size(); k++) {
++    std::string piece = pieces[k];
++    if (args_->segMarkers) {
++      if (k == 0) {
++        piece = BOW + piece;
++      }
++      if (k + 1 == pieces.size()) {
++        piece += EOW;
++      }
++    }
++    out.push_back(piece);
++  }
++  return out;
++}
++
+ void Dictionary::initNgrams() {
++  // [thesis] collect the pieces used by vocabulary words before building lists
++  trainedPieces_.clear();
++  if (args_->segs && !args_->segs->empty()) {
++    for (size_t i = 0; i < size_; i++) {
++      if (words_[i].word != EOS) {
++        for (const auto& p : segPieces(BOW + words_[i].word + EOW)) {
++          trainedPieces_.insert(p);
++        }
++      }
++    }
++  }
+   for (size_t i = 0; i < size_; i++) {
+     std::string word = BOW + words_[i].word + EOW;
+     words_[i].subwords.clear();
+diff --git a/src/dictionary.h b/src/dictionary.h
+index e25e801..da02cc8 100644
+--- a/src/dictionary.h
++++ b/src/dictionary.h
+@@ -15,6 +15,7 @@
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "args.h"
+@@ -41,6 +42,9 @@ class Dictionary {
+   int32_t find(const std::string_view, uint32_t h) const;
+   void initTableDiscard();
+   void initNgrams();
++  // [thesis] segmentation pieces actually used by vocabulary words (= trained)
++  std::unordered_set<std::string> trainedPieces_;
++  std::vector<std::string> segPieces(const std::string& word) const;
+   void reset(std::istream&) const;
+   void pushHash(std::vector<int32_t>&, int32_t) const;
+   void addSubwords(std::vector<int32_t>&, const std::string_view, int32_t) const;
+diff --git a/src/fasttext.cc b/src/fasttext.cc
+index 99d173e..fdeba47 100644
+--- a/src/fasttext.cc
++++ b/src/fasttext.cc
+@@ -22,7 +22,7 @@
+ 
+ namespace fasttext {
+ 
+-constexpr int32_t FASTTEXT_VERSION = 12; /* Version 1b */
++constexpr int32_t FASTTEXT_VERSION = 14; /* 12 + [thesis] segmentation block (+ markers flag) */
+ constexpr int32_t FASTTEXT_FILEFORMAT_MAGIC_INT32 = 793712314;
+ 
+ bool comparePairs(
+@@ -199,6 +199,7 @@ void FastText::saveModel(const std::string& filename) {
+   }
+   signModel(ofs);
+   args_->save(ofs);
++  args_->saveSegs(ofs); // [thesis]
+   dict_->save(ofs);
+ 
+   ofs.write((char*)&(quant_), sizeof(bool));
+@@ -241,6 +242,9 @@ void FastText::loadModel(std::istream& in) {
+   input_ = std::make_shared<DenseMatrix>();
+   output_ = std::make_shared<DenseMatrix>();
+   args_->load(in);
++  if (version >= 13) {
++    args_->loadSegs(in, version); // [thesis]
++  }
+   if (version == 11 && args_->model == model_name::sup) {
+     // backward compatibility: old supervised models do not use char ngrams.
+     args_->maxn = 0;
+@@ -742,6 +746,9 @@ std::shared_ptr<Matrix> FastText::createTrainOutputMatrix() const {
+ 
+ void FastText::train(const Args& args, const TrainCallback& callback) {
+   args_ = std::make_shared<Args>(args);
++  if (!args_->segFile.empty() && args_->segs->empty()) {
++    args_->loadSegFile(); // [thesis]
++  }
+   dict_ = std::make_shared<Dictionary>(args_);
+   if (args_->input == "-") {
+     // manage expectations

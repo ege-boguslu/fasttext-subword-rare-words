@@ -1,0 +1,38 @@
+diff --git a/src/densematrix.cc b/src/densematrix.cc
+index a887fd6..ea9ee67 100644
+--- a/src/densematrix.cc
++++ b/src/densematrix.cc
+@@ -39,17 +39,18 @@ void DenseMatrix::uniformThread(real a, int block, int32_t seed) {
+   std::minstd_rand rng(block + seed);
+   std::uniform_real_distribution<> uniform(-a, a);
+   int64_t blockSize = (m_ * n_) / 10;
+-  for (int64_t i = blockSize * block;
+-       i < (m_ * n_) && i < blockSize * (block + 1);
+-       i++) {
++  int64_t end = (block == 9) ? m_ * n_ : blockSize * (block + 1);
++  for (int64_t i = blockSize * block; i < end; i++) {
+     data_[i] = uniform(rng);
+   }
+ }
+ 
++// FIX: the matrix is split into 10 blocks, but the original code only filled
++// `thread` of them, leaving the rest uninitialised when -thread < 10.
+ void DenseMatrix::uniform(real a, unsigned int thread, int32_t seed) {
+   if (thread > 1) {
+     std::vector<std::thread> threads;
+-    for (int i = 0; i < thread; i++) {
++    for (int i = 0; i < 10; i++) {
+       threads.push_back(std::thread([=]() { uniformThread(a, i, seed); }));
+     }
+     for (int32_t i = 0; i < threads.size(); i++) {
+@@ -57,7 +58,9 @@ void DenseMatrix::uniform(real a, unsigned int thread, int32_t seed) {
+     }
+   } else {
+     // webassembly can't instantiate `std::thread`
+-    uniformThread(a, 0, seed);
++    for (int i = 0; i < 10; i++) {
++      uniformThread(a, i, seed);
++    }
+   }
+ }
+ 
